@@ -1,21 +1,9 @@
 """
-audit.py
---------
 Scans a git repository for hardcoded secrets using three tools:
-  1. truffleHog     - scans git history + filesystem (v3, --no-verification)
+  1. truffleHog     - scans git history + filesystem
   2. gitleaks       - scans git history + current files
   3. detect-secrets - scans current files via Python API
 
-Output: results.json saved inside the scanned repo folder.
-
-USAGE:
-  python audit.py                        # scan current folder
-  python audit.py --path /path/to/repo   # scan a specific repo
-
-REQUIREMENTS (Arch Linux):
-  trufflehog     -> yay -S trufflehog
-  gitleaks       -> sudo pacman -S gitleaks
-  detect-secrets -> pip install detect-secrets
 """
 
 import argparse
@@ -24,14 +12,84 @@ import os
 import shutil
 import subprocess
 import tempfile
+import re
 from pathlib import Path
 
+SECRET_PATTERNS = {
+    "AWS Access Key": re.compile(
+        r"AKIA[0-9A-Z]{16}"
+    ),
 
-# ─── Tool 1: truffleHog ──────────────────────────────────────────────────────
-# v3 syntax:
-#   trufflehog git        -j --no-verification file://<path>  → git history
-#   trufflehog filesystem -j --no-verification <path>         → current files
-# --no-verification makes it report unverified secrets too (not just live ones)
+    "GitHub Token": re.compile(
+        r"gh[pousr]_[A-Za-z0-9]{36,}"
+    ),
+
+    "Slack Token": re.compile(
+        r"xox[baprs]-[A-Za-z0-9-]{10,}"
+    ),
+
+    "Stripe Live Key": re.compile(
+        r"sk_live_[A-Za-z0-9]{20,}"
+    ),
+
+    "Google API Key": re.compile(
+        r"AIza[0-9A-Za-z\-_]{35}"
+    ),
+
+    "Private Key": re.compile(
+        r"-----BEGIN (RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----"
+    ),
+
+    "JWT": re.compile(
+        r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"
+    ),
+}
+
+def run_regex_scan(repo_path):
+    findings = []
+
+    for root, dirs, files in os.walk(repo_path):
+        dirs[:] = [
+            d for d in dirs
+            if d not in {
+                ".git",
+                ".venv",
+                "venv",
+                "__pycache__",
+                "node_modules",
+                "tests",
+                "test",
+                "fixtures",
+                "examples",
+            }
+        ]
+
+        for fname in files:
+
+            path = os.path.join(root, fname)
+            try:
+                with open(
+                    path,
+                    "r",
+                    encoding="utf-8",
+                    errors="ignore"
+                ) as f:
+                    content = f.read()
+
+            except Exception:
+                continue
+
+            for secret_type, pattern in SECRET_PATTERNS.items():
+                for match in pattern.finditer(content):
+                    findings.append({
+                        "file": path,
+                        "reason": secret_type,
+                        "snippet": match.group()[:150],
+                    })
+
+    return findings, None
+
+# Tool 1: truffleHog 
 
 def run_trufflehog(repo_path):
     if not shutil.which("trufflehog"):
@@ -62,10 +120,15 @@ def run_trufflehog(repo_path):
                 except json.JSONDecodeError:
                     continue
 
-                # v3 JSON structure
+
                 source_meta = item.get("SourceMetadata", {}).get("Data", {})
                 git_data  = source_meta.get("Git", {})
                 file_data = source_meta.get("Filesystem", {})
+
+                filepath = git_data.get("file") or file_data.get("file", "")
+
+                if "/.git/" in filepath:
+                    continue
 
                 findings.append({
                     "file":    git_data.get("file") or file_data.get("file", "unknown"),
@@ -80,10 +143,7 @@ def run_trufflehog(repo_path):
     return findings, None
 
 
-# ─── Tool 2: gitleaks ────────────────────────────────────────────────────────
-# gitleaks git    -s <path>  → scans full git commit history
-# gitleaks detect -s <path>  → scans current files
-# Both use -f json -r <file> for JSON output
+# Tool 2: gitleaks
 
 def _run_gitleaks_cmd(cmd, repo_path):
     tmp = tempfile.NamedTemporaryFile(suffix=".json", delete=False)
@@ -103,7 +163,7 @@ def _run_gitleaks_cmd(cmd, repo_path):
 
         findings = []
         for item in json.loads(content):
-            # gitleaks v8 uses capitalized keys (File, Commit, RuleID, Secret)
+
             findings.append({
                 "file":    item.get("File", "unknown"),
                 "commit":  (item.get("Commit") or "")[:12],
@@ -136,10 +196,7 @@ def run_gitleaks(repo_path):
     return findings, None
 
 
-# ─── Tool 3: detect-secrets ──────────────────────────────────────────────────
-# Uses Python API directly — NOT the CLI.
-# The CLI in v1.5+ silently drops unverified secrets giving 0 findings.
-# The API has no such filter.
+# Tool 3: detect-secrets
 
 def run_detect_secrets(repo_path):
     try:
@@ -167,6 +224,23 @@ def run_detect_secrets(repo_path):
 
             for file_path, secret_list in secrets.json().items():
                 for s in secret_list:
+                    
+                    if s.get("type") == "Secret Keyword":
+                        with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
+                            lines = f.readlines()
+                            
+                            line_num = s.get("line_number")
+                            if line_num and line_num <= len(lines):
+                                line = lines[line_num - 1]
+
+                    matched = False
+                    for pattern in SECRET_PATTERNS.values():
+                        if pattern.search(line):
+                            matched = True
+                            break
+
+                    if not matched:
+                        continue
                     findings.append({
                         "file":    file_path,
                         "line":    s.get("line_number"),
@@ -179,8 +253,6 @@ def run_detect_secrets(repo_path):
 
     return findings, None
 
-
-# ─── Main ─────────────────────────────────────────────────────────────────────
 
 def main():
     parser = argparse.ArgumentParser(description="Scan a repo for hardcoded secrets.")
@@ -196,6 +268,7 @@ def main():
         ("truffleHog",     run_trufflehog),
         ("gitleaks",       run_gitleaks),
         ("detect-secrets", run_detect_secrets),
+        ("regex-scan", run_regex_scan),
     ]:
         print(f"  Running {tool_name}...", end=" ", flush=True)
         findings, error = tool_fn(repo)

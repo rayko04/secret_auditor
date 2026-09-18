@@ -1,12 +1,6 @@
 """
-pre_commit_hook.py
-------------------
-Git runs this automatically before every commit.
-Scans only the staged files using detect-secrets Python API.
-Blocks the commit if any secrets are found.
+pre_commit_hook.py blocks any commits that contain hardcoded secrets
 
-Install with: python install_hook.py
-Requires:     pip install detect-secrets
 """
 
 import json
@@ -14,11 +8,42 @@ import os
 import subprocess
 import sys
 import tempfile
+import re
 from pathlib import Path
 
 SCANNABLE_EXTENSIONS = {
     ".py", ".js", ".ts", ".env", ".cfg",
     ".ini", ".yaml", ".yml", ".json", ".toml", ".sh",
+}
+
+SECRET_PATTERNS = {
+    "AWS Access Key": re.compile(
+        r"AKIA[0-9A-Z]{16}"
+    ),
+
+    "GitHub Token": re.compile(
+        r"gh[pousr]_[A-Za-z0-9]{36,}"
+    ),
+
+    "Slack Token": re.compile(
+        r"xox[baprs]-[A-Za-z0-9-]{10,}"
+    ),
+
+    "Stripe Live Key": re.compile(
+        r"sk_live_[A-Za-z0-9]{20,}"
+    ),
+
+    "Google API Key": re.compile(
+        r"AIza[0-9A-Za-z\-_]{35}"
+    ),
+
+    "Private Key": re.compile(
+        r"-----BEGIN (RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----"
+    ),
+
+    "JWT": re.compile(
+        r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"
+    ),
 }
 
 
@@ -71,8 +96,27 @@ def main():
             with default_settings():
                 secrets = SecretsCollection()
                 secrets.scan_file(tmp_path)
+                
                 for secret_list in secrets.json().values():
                     for s in secret_list:
+                        
+                        if s.get("type") == "Secret Keyword":
+                            with open(tmp_path, "r", encoding="utf-8", errors="ignore") as f:
+                                lines = f.readlines()
+                            
+                                line_num = s.get("line_number")
+                                if line_num and line_num <= len(lines):
+                                    line = lines[line_num - 1]
+
+                        matched = False
+                        for pattern in SECRET_PATTERNS.values():
+                            if pattern.search(line):
+                                matched = True
+                                break
+
+                        if not matched:
+                            continue
+                        
                         all_findings.append({
                             "file": filepath,
                             "line": s.get("line_number"),

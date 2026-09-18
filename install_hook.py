@@ -1,12 +1,3 @@
-"""
-install_hook.py
----------------
-Installs the pre-commit hook into your git repo.
-Run this once from inside your repo.
-
-Usage: python install_hook.py
-"""
-
 import stat
 import sys
 from pathlib import Path
@@ -32,12 +23,12 @@ def main():
     dest = root / ".git" / "hooks" / "pre-commit"
 
     if sys.platform == "win32":
-        # Windows: write a .cmd file that calls Python
+        # for windows
         dest_cmd = root / ".git" / "hooks" / "pre-commit.cmd"
         dest_cmd.write_text(f'@echo off\npython "{hook_script}" %*\n', encoding="utf-8")
         print(f"Installed (Windows): {dest_cmd}")
     else:
-        # Linux/macOS: write a bash script that calls Python
+        # for posix
         dest.write_text(
             f'#!/bin/sh\nexec python3 "{hook_script}" "$@"\n',
             encoding="utf-8"
